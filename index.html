@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Neural Racer: Head Motion Edition</title>
+    <style>
+        :root {
+            --neon-blue: #00f3ff;
+            --neon-pink: #ff00ff;
+            --hud-bg: rgba(0, 10, 20, 0.85);
+        }
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Courier New', sans-serif; }
+        
+        /* HUD & UI */
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; z-index: 10; }
+        
+        .hud-panel {
+            position: absolute;
+            background: var(--hud-bg);
+            border: 1px solid var(--neon-blue);
+            color: var(--neon-blue);
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 0 10px var(--neon-blue);
+        }
+
+        #speedometer { bottom: 20px; right: 20px; text-align: right; }
+        #speed-val { font-size: 3rem; font-weight: bold; color: #fff; }
+        #boost-meter { 
+            width: 200px; height: 10px; background: #333; margin-top: 5px;
+            border: 1px solid #555; position: relative;
+        }
+        #boost-fill { width: 0%; height: 100%; background: var(--neon-pink); transition: width 0.1s; }
+
+        #debug-view { 
+            top: 20px; left: 20px; width: 160px; height: 120px; 
+            border: 1px solid #333; opacity: 0.8;
+            transform: scaleX(-1); /* Mirror view */
+        }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        
+        #overlay-canvas {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+        }
+
+        #status-msg {
+            position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
+            color: white; font-size: 1.2rem; text-shadow: 0 0 5px black;
+        }
+
+        /* Calibration Screen */
+        #start-screen {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.9); z-index: 100;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            color: white; pointer-events: auto;
+        }
+        button {
+            background: var(--neon-blue); border: none; padding: 15px 40px;
+            font-size: 1.5rem; font-weight: bold; cursor: pointer; margin-top: 20px;
+            clip-path: polygon(10% 0, 100% 0, 100% 70%, 90% 100%, 0 100%, 0 30%);
+        }
+        button:hover { background: #fff; box-shadow: 0 0 20px var(--neon-blue); }
+        button:disabled { background: #555; cursor: wait; }
+
+        .loader {
+            width: 40px; height: 40px; border: 4px solid #333; 
+            border-top: 4px solid var(--neon-blue); border-radius: 50%;
+            animation: spin 1s linear infinite; margin-bottom: 20px;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="start-screen">
+        <h1>NEURAL RACER</h1>
+        <div id="loading-spinner" class="loader"></div>
+        <p id="loading-text">Initializing Vision Engine...</p>
+        <ul style="text-align: left; line-height: 1.6;">
+            <li>HEAD TILT → <b>STEER</b></li>
+            <li>LEAN FORWARD → <b>GAS</b></li>
+            <li>LEAN BACK → <b>BRAKE</b></li>
+        </ul>
+        <button id="start-btn" disabled>CALIBRATE & START</button>
+    </div>
+
+    <div id="ui-layer">
+        <div id="debug-view" class="hud-panel">
+            <video id="webcam" autoplay playsinline></video>
+            <canvas id="overlay-canvas"></canvas>
+        </div>
+        
+        <div id="status-msg">WAITING FOR DRIVER...</div>
+
+        <div id="speedometer" class="hud-panel">
+            <div>SPEED</div>
+            <div id="speed-val">0</div>
+            <div>KM/H</div>
+            <div id="boost-meter"><div id="boost-fill"></div></div>
+        </div>
+    </div>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { FilesetResolver, FaceLandmarker } from '@mediapipe/tasks-vision';
+
+    // --- CONFIGURATION ---
+    const CONFIG = {
+        cameraLerp: 0.1,      // Smooths camera input (0.01 = slow, 1.0 = instant)
+        steerSensitivity: 2.5,
+        leanThreshold: 0.1,   // Deadzone for leaning
+        maxSpeed: 280,
+        acceleration: 1.5,
+        friction: 0.3,
+        boostThreshold: 3.0   // Velocity of head movement to trigger boost
+    };
+
+    // --- GAME STATE ---
+    const state = {
+        isPlaying: false,
+        speed: 0,
+        pos: 0, // Track position (X)
+        trackOffset: 0, // Curve of the road
+        boost: 0,
+        inputs: { steer: 0, gas: 0 },
+        calibration: {
+            neutralTilt: 0,
+            neutralDepth: 0 // Z-distance
+        }
+    };
+
+    // --- 1. VISION ENGINE (MediaPipe) ---
+    let faceLandmarker;
+    let webcamRunning = false;
+    const video = document.getElementById('webcam');
+    const startBtn = document.getElementById('start-btn');
+    const loadText = document.getElementById('loading-text');
+    const spinner = document.getElementById('loading-spinner');
+
+    // Setup Vision
+    async function setupVision() {
+        const vision = await FilesetResolver.forVisionTasks(
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+        );
+        faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+            baseOptions: {
+                modelAssetPath: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`,
+                delegate: "GPU"
+            },
+            outputFaceBlendshapes: false,
+            runningMode: "VIDEO",
+            numFaces: 1
+        });
+
+        // Activate Webcam
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        video.srcObject = stream;
+        video.addEventListener("loadeddata", () => {
+            webcamRunning = true;
+            spinner.style.display = 'none';
+            loadText.innerText = "Camera Active. Sit comfortably.";
+            startBtn.disabled = false;
+            predictWebcam();
+        });
+    }
+
+    // Input Processing Loop
+    let lastVideoTime = -1;
+    let lastHeadZ = 0;
+
+    function predictWebcam() {
+        if (lastVideoTime !== video.currentTime) {
+            lastVideoTime = video.currentTime;
+            const results = faceLandmarker.detectForVideo(video, performance.now());
+            
+            if (results.faceLandmarks && results.faceLandmarks.length > 0) {
+                processGestures(results.faceLandmarks[0]);
+            }
+        }
+        if (webcamRunning) requestAnimationFrame(predictWebcam);
+    }
+
+    // --- 2. GESTURE LOGIC ---
+    function processGestures(landmarks) {
+        // Landmarks: 4 (Nose), 234 (Left Ear), 454 (Right Ear)
+        const nose = landmarks[4];
+        const leftEar = landmarks[234];
+        const rightEar = landmarks[454];
+
+        // 1. Calculate Tilt (Roll) - Angle between ears
+        const dy = rightEar.y - leftEar.y;
+        const dx = rightEar.x - leftEar.x;
+        const rawTilt = Math.atan2(dy, dx); // Radians
+
+        // 2. Calculate Depth (Z) - Using width of face as proxy (Wider = Closer)
+        // MediaPipe Z is relative, using Euclidian distance of ears is more stable
+        const faceWidth = Math.sqrt(Math.pow(dx, 2) + Math.pow(dy, 2)); 
+        const rawDepth = faceWidth; 
+
+        // 3. Calibration Offset
+        if (!state.isPlaying) return; // Don't process controls if calibrated yet
+
+        // Normalize Inputs
+        let steer = (rawTilt - state.calibration.neutralTilt) * CONFIG.steerSensitivity;
+        let gasInput = (rawDepth - state.calibration.neutralDepth) * 5.0; // Scale up
+
+        // Smoothing (Exponential Moving Average)
+        state.inputs.steer = lerp(state.inputs.steer, steer, CONFIG.cameraLerp);
+        
+        // Deadzone for Gas/Brake
+        if (Math.abs(gasInput) < CONFIG.leanThreshold) gasInput = 0;
+        state.inputs.gas = lerp(state.inputs.gas, gasInput, 0.05);
+
+        // Boost Detection (Sudden forward jerk)
+        const deltaZ = (rawDepth - lastHeadZ) * 100;
+        if (deltaZ > CONFIG.boostThreshold && state.boost <= 0) {
+            activateBoost();
+        }
+        lastHeadZ = rawDepth;
+
+        // Visual Feedback Logic
+        const status = document.getElementById('status-msg');
+        if (state.inputs.gas > 0.2) status.innerText = "ACCELERATING";
+        else if (state.inputs.gas < -0.2) status.innerText = "BRAKING";
+        else status.innerText = "CRUISING";
+    }
+
+    function calibrate() {
+        // Capture instantaneous values as "zero"
+        const results = faceLandmarker.detectForVideo(video, performance.now());
+        if (results.faceLandmarks && results.faceLandmarks.length > 0) {
+            const l = results.faceLandmarks[0];
+            const left = l[234];
+            const right = l[454];
+            
+            state.calibration.neutralTilt = Math.atan2(right.y - left.y, right.x - left.x);
+            state.calibration.neutralDepth = Math.sqrt(Math.pow(right.x - left.x, 2) + Math.pow(right.y - left.y, 2));
+            
+            state.isPlaying = true;
+            document.getElementById('start-screen').style.display = 'none';
+        } else {
+            alert("No face detected! Please ensure good lighting.");
+        }
+    }
+
+    // --- 3. GAME ENGINE (Three.js) ---
+    const scene = new THREE.Scene();
+    // Synthwave Fog
+    scene.fog = new THREE.FogExp2(0x000000, 0.02);
+
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    // -- World --
+    // Infinite Grid Floor
+    const gridHelper = new THREE.GridHelper(200, 50, 0xff00ff, 0x220033);
+    scene.add(gridHelper);
+    
+    // Moving Road Strips
+    const geometry = new THREE.BoxGeometry(1, 0.1, 5);
+    const material = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
+    const roads = [];
+    for(let i=0; i<20; i++) {
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.position.z = -i * 10;
+        mesh.position.x = (Math.random() - 0.5) * 40; // Random X scatter
+        scene.add(mesh);
+        roads.push(mesh);
+    }
+
+    // The Player Car (Stylized)
+    const carGroup = new THREE.Group();
+    const carBody = new THREE.Mesh(
+        new THREE.BoxGeometry(2, 1, 4),
+        new THREE.MeshNormalMaterial() // Looks cool without lights
+    );
+    carBody.position.y = 0.5;
+    carGroup.add(carBody);
+    
+    // Engine Glow
+    const glowGeo = new THREE.BoxGeometry(1.8, 0.5, 0.5);
+    const glowMat = new THREE.MeshBasicMaterial({ color: 0x00f3ff });
+    const glow = new THREE.Mesh(glowGeo, glowMat);
+    glow.position.set(0, 0.5, 2);
+    carGroup.add(glow);
+
+    scene.add(carGroup);
+    camera.position.set(0, 3, 6);
+    camera.lookAt(carGroup.position);
+
+    // --- 4. PHYSICS & LOOP ---
+    function lerp(start, end, amt) {
+        return (1 - amt) * start + amt * end;
+    }
+
+    function activateBoost() {
+        state.boost = 100;
+        document.getElementById('status-msg').innerText = "TURBO BOOST!";
+        document.getElementById('status-msg').style.color = "#ff00ff";
+        setTimeout(() => document.getElementById('status-msg').style.color = "white", 500);
+    }
+
+    function gameLoop() {
+        requestAnimationFrame(gameLoop);
+
+        if (!state.isPlaying) return;
+
+        // 1. Calculate Acceleration
+        let targetSpeed = 0;
+        
+        // Keyboard Fallback
+        const keys = {
+            ArrowUp: state.inputs.gas > 0.1,
+            ArrowDown: state.inputs.gas < -0.1,
+            ArrowLeft: state.inputs.steer < -0.1,
+            ArrowRight: state.inputs.steer > 0.1
+        };
+
+        if (keys.ArrowUp) targetSpeed = CONFIG.maxSpeed;
+        else if (keys.ArrowDown) targetSpeed = -50;
+        
+        // Apply Physics
+        if (targetSpeed > state.speed) state.speed += CONFIG.acceleration;
+        if (targetSpeed < state.speed) state.speed -= CONFIG.acceleration * 2; // Brake faster
+        
+        // Friction
+        if (!keys.ArrowUp && !keys.ArrowDown) state.speed *= 0.98;
+
+        // Boost Logic
+        if (state.boost > 0) {
+            state.speed += 5; // Instant add
+            state.boost -= 2;
+        }
+
+        // Clamp Max Speed (allow overspeed for boost)
+        const currentMax = state.boost > 0 ? CONFIG.maxSpeed * 1.5 : CONFIG.maxSpeed;
+        if (state.speed > currentMax) state.speed = currentMax;
+        if (state.speed < 0) state.speed = 0;
+
+        // 2. Steering & Curve Logic
+        // Generate a fake curve based on time
+        const time = Date.now() * 0.0005;
+        state.trackOffset = Math.sin(time) * 30; // The world curves left/right
+
+        // Move Player X
+        // Steer input moves car X, speed affects how fast you can move X
+        const steerForce = state.inputs.steer * (state.speed / 50);
+        state.pos -= steerForce;
+
+        // Keep player in bounds visuals (Simple arcade logic: World moves, car stays centered-ish)
+        carGroup.position.x = lerp(carGroup.position.x, -state.inputs.steer * 5, 0.1);
+        carGroup.rotation.z = -state.inputs.steer * 0.5; // Bank turn
+        carGroup.rotation.y = -state.inputs.steer * 0.2; // Turn into curve
+
+        // 3. Move World Elements (Fake Speed)
+        const speedScale = state.speed * 0.1;
+        
+        roads.forEach((mesh) => {
+            mesh.position.z += speedScale;
+            if (mesh.position.z > 10) {
+                mesh.position.z = -150; // Recycle
+                mesh.position.x = (Math.random() - 0.5) * 60 + state.trackOffset; 
+            }
+        });
+
+        // 4. Update HUD
+        document.getElementById('speed-val').innerText = Math.floor(state.speed);
+        document.getElementById('boost-fill').style.width = state.boost + "%";
+
+        // Camera Follow
+        // Shake camera on high speed
+        const shake = state.speed > 200 ? (Math.random() - 0.5) * 0.1 : 0;
+        camera.position.x = lerp(camera.position.x, carGroup.position.x * 0.5, 0.1) + shake;
+        camera.position.y = 3 + Math.abs(state.inputs.gas) + shake; // Lift camera when leaning back/forward
+        
+        // Field of View effect for speed
+        camera.fov = 75 + (state.speed / 10);
+        camera.updateProjectionMatrix();
+
+        renderer.render(scene, camera);
+    }
+
+    // --- EVENT LISTENERS ---
+    startBtn.addEventListener('click', calibrate);
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Keyboard Listeners (Fallback)
+    window.addEventListener('keydown', (e) => {
+        if(e.key === 'ArrowLeft') state.inputs.steer = -0.8;
+        if(e.key === 'ArrowRight') state.inputs.steer = 0.8;
+        if(e.key === 'ArrowUp') state.inputs.gas = 0.5;
+        if(e.key === 'ArrowDown') state.inputs.gas = -0.5;
+        if(e.key === 'Shift') activateBoost();
+    });
+    window.addEventListener('keyup', (e) => {
+        if(['ArrowLeft', 'ArrowRight'].includes(e.key)) state.inputs.steer = 0;
+        if(['ArrowUp', 'ArrowDown'].includes(e.key)) state.inputs.gas = 0;
+    });
+
+    // --- INIT ---
+    setupVision();
+    gameLoop();
+
+</script>
+</body>
+</html>
